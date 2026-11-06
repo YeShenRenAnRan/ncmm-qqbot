@@ -203,6 +203,9 @@ func (h *Handler) HandleMessage(ctx context.Context, msg *bot.C2CMessage) {
 	case lower == "/log" || strings.HasPrefix(lower, "/log "):
 		h.handleLogCommand(ctx, senderOpenID, msgID, content)
 
+	case lower == "/task" || lower == "/progress" || lower == "/进度" || lower == "任务":
+		h.handleTaskStatus(ctx, senderOpenID, msgID)
+
 	case strings.HasPrefix(lower, "/cookie") || isCookieString(content):
 		h.handleCookieUpdate(ctx, senderOpenID, msgID, content)
 
@@ -228,6 +231,7 @@ func (h *Handler) handleHelp(ctx context.Context, openID, msgID string) {
 • /log [行数]       ：查看正在运行或最近一次命令的执行日志（默认10行）
 • /run             ：立即触发日常打卡任务
 • /status          ：查看各账号状态与配置文件
+• /task 或 /进度    ：查看定时任务运行状态与刷歌进度
 • /myid            ：查看我的 OpenID 标识
 • /help            ：查看本帮助菜单
 
@@ -1324,4 +1328,96 @@ func cleanOutput(primary, fallback string) string {
 		s = s[:500] + "\n...(输出过长已截断)"
 	}
 	return s
+}
+
+
+// ponytail: 只读 ncmm 自己的运行记录与日志，不调需鉴权的 WebUI API
+type taskRunRecord struct {
+	JobName    string `json:"jobName"`
+	Command    string `json:"command"`
+	Status     string `json:"status"`
+	StartedAt  string `json:"startedAt"`
+	FinishedAt string `json:"finishedAt"`
+	ExitCode   int    `json:"exitCode"`
+	Error      string `json:"error"`
+}
+
+var playidsProgressRe = regexp.MustCompile(`\[playids\] [^：]+：第(\d+)/(\d+)首`)
+
+func (h *Handler) handleTaskStatus(ctx context.Context, openID, msgID string) {
+	home := h.cfgGetter.Get().NCMMHome
+	if home == "" {
+		h.replyText(ctx, openID, "⚠️ 未配置 ncmm_home，无法读取任务记录。", msgID)
+		return
+	}
+	runsDir := filepath.Join(home, "log", "runs")
+	entries, err := os.ReadDir(runsDir)
+	if err != nil {
+		h.replyText(ctx, openID, "⚠️ 读取任务记录失败: "+err.Error(), msgID)
+		return
+	}
+	latest := ""
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") && e.Name() > latest {
+			latest = e.Name()
+		}
+	}
+	if latest == "" {
+		h.replyText(ctx, openID, "ℹ️ 暂无任务运行记录。", msgID)
+		return
+	}
+	b, err := os.ReadFile(filepath.Join(runsDir, latest))
+	if err != nil {
+		h.replyText(ctx, openID, "⚠️ 读取 "+latest+" 失败: "+err.Error(), msgID)
+		return
+	}
+	var r taskRunRecord
+	if err := json.Unmarshal(b, &r); err != nil {
+		h.replyText(ctx, openID, "⚠️ 解析任务记录失败: "+err.Error(), msgID)
+		return
+	}
+	icon := map[string]string{
+		"running": "⏳ 运行中", "success": "✅ 已完成", "failed": "❌ 失败",
+		"skipped": "⏭️ 跳过", "interrupted": "⚠️ 中断", "stopped": "🛑 已停止",
+	}[r.Status]
+	if icon == "" {
+		icon = r.Status
+	}
+	start, _ := time.Parse(time.RFC3339Nano, r.StartedAt)
+	extra := ""
+	if r.Status == "running" && !start.IsZero() {
+		extra = fmt.Sprintf("，已运行 %v", time.Since(start).Round(time.Second))
+	} else if r.FinishedAt != "" {
+		if fin, err := time.Parse(time.RFC3339Nano, r.FinishedAt); err == nil && !start.IsZero() {
+			extra = fmt.Sprintf("，耗时 %v", fin.Sub(start).Round(time.Second))
+		}
+	}
+	progress := ""
+	logPath := filepath.Join(home, "log", "ncm.log")
+	if f, err := os.Open(logPath); err == nil {
+		defer f.Close()
+		if st, err := f.Stat(); err == nil && st.Size() > 65536 {
+			f.Seek(-65536, io.SeekEnd)
+		}
+		if tailBytes, err := io.ReadAll(f); err == nil {
+			lines := strings.Split(string(tailBytes), "\n")
+			for i := len(lines) - 1; i >= 0 && i >= len(lines)-300; i-- {
+				if m := playidsProgressRe.FindStringSubmatch(lines[i]); m != nil {
+					progress = fmt.Sprintf("\n🎵 刷歌进度: %s/%s 首", m[1], m[2])
+					break
+				}
+			}
+		}
+	}
+	startStr := r.StartedAt
+	if !start.IsZero() {
+		startStr = start.Format("01-02 15:04:05")
+	}
+	resp := fmt.Sprintf("📋 定时任务状态\n任务: %s (%s)\n状态: %s%s\n开始: %s\n记录: %s",
+		r.JobName, r.Command, icon, extra, startStr, latest)
+	if r.Error != "" {
+		resp += "\n备注: " + r.Error
+	}
+	resp += progress
+	h.replyText(ctx, openID, resp, msgID)
 }
